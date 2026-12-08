@@ -94,6 +94,38 @@ function Format-Delta {
     else              { return "0" }
 }
 
+function Test-NameMatch {
+    param([string]$Name, [string[]]$Patterns)
+    foreach ($p in $Patterns) {
+        if ($Name -like $p) { return $true }
+    }
+    return $false
+}
+
+# Delete everything under $Root except what the ignore rules match. Not done
+# with Robocopy: a /MIR from an empty folder purges whole subtrees without
+# checking the excludes inside them (e.g. src\data\ is lost).
+function Remove-Unprotected {
+    param([string]$Root, [string[]]$XDirs, [string[]]$XFiles)
+    foreach ($item in Get-ChildItem -LiteralPath $Root -Force) {
+        if ($item.PSIsContainer) {
+            if (Test-NameMatch $item.Name $XDirs) { continue }
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                # Junction/symlink: remove the link only, never its target.
+                [IO.Directory]::Delete($item.FullName)
+                continue
+            }
+            Remove-Unprotected $item.FullName $XDirs $XFiles
+            if (-not (Get-ChildItem -LiteralPath $item.FullName -Force)) {
+                Remove-Item -LiteralPath $item.FullName -Force
+            }
+        }
+        elseif (-not (Test-NameMatch $item.Name $XFiles)) {
+            Remove-Item -LiteralPath $item.FullName -Force
+        }
+    }
+}
+
 function Show-Help {
     Write-JRepo "INFO" ""
     Write-JRepo "INFO" "  JRepo - A dead-simple file sync tool"
@@ -114,6 +146,9 @@ function Show-Help {
     Write-JRepo "INFO" "    --all       Sync ALL files (ignore .jrepoignore)"
     Write-JRepo "INFO" "    --force     Wipe destination first (prompts to confirm)"
     Write-JRepo "INFO" "    --dry-run   Preview only, no changes made"
+    Write-JRepo "INFO" ""
+    Write-JRepo "INFO" "  Destination files matched by .jrepoignore are never"
+    Write-JRepo "INFO" "  deleted, even with --all or --force."
     Write-JRepo "INFO" ""
 }
 
@@ -323,7 +358,9 @@ if ($localFolder -ne $remoteFolder) {
 }
 
 # ===================================================================
-#  Parse .jrepoignore  (skipped when --all)
+#  Parse .jrepoignore
+#  Read even with --all: the rules then only protect destination
+#  files from deletion instead of excluding them from the copy.
 # ===================================================================
 
 $xDirs  = @()
@@ -331,48 +368,45 @@ $xFiles = @()
 $IgnoreFile = Join-Path $ProjectDir ".jrepoignore"
 
 if ($All) {
-    Write-JRepo "INFO" "Syncing ALL files (ignoring .jrepoignore)."
+    Write-JRepo "INFO" "Syncing ALL files (.jrepoignore only protects destination files)."
 }
-else {
-    if (Test-Path $IgnoreFile) {
-        Write-JRepo "INFO" "Reading .jrepoignore..."
-        $lines = Get-Content $IgnoreFile
-        foreach ($rawLine in $lines) {
-            $entry = $rawLine.Trim()
-            if ([string]::IsNullOrWhiteSpace($entry)) { continue }
-            if ($entry.StartsWith("#")) { continue }
 
-            if ($entry.StartsWith("/")) {
-                $xDirs += $entry.TrimStart("/")
-            }
-            elseif ($entry.EndsWith("/")) {
-                $xDirs += $entry.TrimEnd("/")
-            }
-            elseif ($entry.StartsWith("*")) {
-                $xFiles += $entry
-            }
-            elseif ($entry.Contains(".")) {
-                $xFiles += $entry
-            }
-            else {
-                $xDirs  += $entry
-                $xFiles += $entry
-            }
+if (Test-Path $IgnoreFile) {
+    Write-JRepo "INFO" "Reading .jrepoignore..."
+    $lines = Get-Content $IgnoreFile
+    foreach ($rawLine in $lines) {
+        $entry = $rawLine.Trim()
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        if ($entry.StartsWith("#")) { continue }
+
+        if ($entry.StartsWith("/")) {
+            $xDirs += $entry.TrimStart("/")
         }
-        Write-JRepo "INFO" ("Excluded dirs : " + ($xDirs -join ", "))
-        Write-JRepo "INFO" ("Excluded files: " + ($xFiles -join ", "))
+        elseif ($entry.EndsWith("/")) {
+            $xDirs += $entry.TrimEnd("/")
+        }
+        elseif ($entry.StartsWith("*")) {
+            $xFiles += $entry
+        }
+        elseif ($entry.Contains(".")) {
+            $xFiles += $entry
+        }
+        else {
+            $xDirs  += $entry
+            $xFiles += $entry
+        }
     }
-    else {
-        Write-JRepo "ERR" "No .jrepoignore file found. Use --all to sync without exclusions."
-        exit 1
-    }
+    Write-JRepo "INFO" ("Excluded dirs : " + ($xDirs -join ", "))
+    Write-JRepo "INFO" ("Excluded files: " + ($xFiles -join ", "))
+}
+elseif (-not $All) {
+    Write-JRepo "ERR" "No .jrepoignore file found. Use --all to sync without exclusions."
+    exit 1
 }
 
 # ===================================================================
 #  Force mode
 # ===================================================================
-
-$IgnoreBackup = $null
 
 if ($Force) {
     if ($DryRun) {
@@ -380,6 +414,7 @@ if ($Force) {
         Write-JRepo "WARN" "  [DRY RUN] ================================================"
         Write-JRepo "WARN" "  Would DELETE all contents at ${ForceTarget}:"
         Write-JRepo "WARN" "    $DestDir"
+        Write-JRepo "WARN" "  except files matched by .jrepoignore."
         Write-JRepo "WARN" "  Then $Command a fresh copy."
         Write-JRepo "WARN" "  =========================================================="
     }
@@ -390,6 +425,8 @@ if ($Force) {
         Write-JRepo "WARN" "  =========================================================="
         Write-JRepo "WARN" "  $DestDir"
         Write-JRepo "WARN" ""
+        Write-JRepo "WARN" "  Kept: files matched by .jrepoignore, and .jrepoignore itself."
+        Write-JRepo "WARN" ""
         Write-JRepo "WARN" "  Then $Command a fresh copy from:"
         Write-JRepo "WARN" "  $SourceDir"
         Write-JRepo "WARN" ""
@@ -399,26 +436,12 @@ if ($Force) {
             exit 0
         }
 
-        # For pull --force: back up .jrepoignore before wiping local dir
-        if ($Command -eq "pull" -and (-not $All) -and (Test-Path $IgnoreFile)) {
-            $IgnoreBackup = Join-Path $env:TEMP "jrepo-ignore-backup.tmp"
-            Copy-Item -Path $IgnoreFile -Destination $IgnoreBackup -Force
-            Write-JRepo "INFO" "Backed up .jrepoignore."
-        }
-
         if (Test-Path $DestDir) {
-            Get-ChildItem -Path $DestDir -Force | Remove-Item -Recurse -Force
-            Write-JRepo "OK" "Destination wiped."
+            Remove-Unprotected $DestDir $xDirs ($xFiles + ".jrepoignore")
+            Write-JRepo "OK" "Destination wiped (protected files kept)."
         }
         else {
             Write-JRepo "INFO" "Destination does not exist yet; nothing to wipe."
-        }
-
-        # Restore .jrepoignore after wipe
-        if ($IgnoreBackup -and (Test-Path $IgnoreBackup)) {
-            Copy-Item -Path $IgnoreBackup -Destination $IgnoreFile -Force
-            Remove-Item -Path $IgnoreBackup -Force
-            Write-JRepo "INFO" "Restored .jrepoignore."
         }
     }
 }
@@ -438,7 +461,7 @@ $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 # Normal run also adds /NDL /NFL to suppress the per-file/dir listing; the
 # summary footer reports the totals. Dry-run keeps the listing so the preview
 # shows what would change.
-$roboFlags = @("/MIR", "/R:2", "/W:1", "/NP", "/NJH", "/NJS")
+$roboFlags = @("/R:2", "/W:1", "/NP", "/NJH", "/NJS")
 if ($DryRun) {
     $roboFlags += "/L"
     Write-JRepo "WARN" "[DRY RUN] No files will be copied."
@@ -447,12 +470,9 @@ else {
     $roboFlags += @("/NDL", "/NFL")
 }
 
-$xdArg = @()
-$xfArg = @()
-if (-not $All) {
-    if ($xDirs.Count  -gt 0) { $xdArg = @("/XD") + $xDirs  }
-    if ($xFiles.Count -gt 0) { $xfArg = @("/XF") + $xFiles }
-}
+$protectArgs = @()
+if ($xDirs.Count  -gt 0) { $protectArgs += @("/XD") + $xDirs  }
+if ($xFiles.Count -gt 0) { $protectArgs += @("/XF") + $xFiles }
 
 # ===================================================================
 #  Run Robocopy
@@ -461,9 +481,27 @@ if (-not $All) {
 Write-JRepo "INFO" ""
 Write-JRepo "INFO" "Syncing..."
 
-ROBOCOPY.exe $SourceDir $DestDir @roboFlags @xdArg @xfArg
+if ($All -and $protectArgs.Count -gt 0) {
+    # --all: Robocopy can't copy an excluded file yet keep it from the purge,
+    # so run two passes. Pass 1 only purges (/XC /XN /XO /XL skip every copy)
+    # and the excludes keep .env, data\ etc. Pass 2 copies everything.
+    ROBOCOPY.exe $SourceDir $DestDir /MIR /XC /XN /XO /XL @roboFlags @protectArgs
+    $roboExit = $LASTEXITCODE
+    if ($roboExit -lt 8) {
+        ROBOCOPY.exe $SourceDir $DestDir /E @roboFlags
+        # Robocopy exit codes are bit flags, so OR the two results.
+        $roboExit = $roboExit -bor $LASTEXITCODE
+    }
+}
+elseif ($All) {
+    ROBOCOPY.exe $SourceDir $DestDir /MIR @roboFlags
+    $roboExit = $LASTEXITCODE
+}
+else {
+    ROBOCOPY.exe $SourceDir $DestDir /MIR @roboFlags @protectArgs
+    $roboExit = $LASTEXITCODE
+}
 
-$roboExit = $LASTEXITCODE
 $stopwatch.Stop()
 
 # ===================================================================

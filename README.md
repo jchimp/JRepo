@@ -26,9 +26,10 @@ Built for the part-time dev who needs to:
 - **Push** from any directory to a network share or mount point
 - **Pull** from a network share or mount point into any directory
 - **Folder name mismatch detection** — warns you if local and remote folder names don't match
-- **Automatic CRLF → LF fix** on Linux pull (safe — only touches text files)
+- **Automatic CRLF → LF fix** on Linux pull (only text files this pull copied; `*.bat`/`*.cmd` keep CRLF)
 - **Sane permissions on Linux pull** — files normalized to `644` (dirs `755`); scripts (`*.sh` or shebang `#!`) get `+x` automatically, so a SMB/CIFS mount won't leave everything executable
 - **`.jrepoignore`** for excluding files and directories (like `.gitignore`)
+- **Protected files** — destination files matched by `.jrepoignore` (`.env`, `data/`, `.git`) are never deleted, even with `--all` or `--force`
 - **`jrepo init`** to create a default `.jrepoignore` with defaults
 
 ---
@@ -109,8 +110,8 @@ Mirrors the current directory **to** a remote path.
 
 | Flag        | Description                                                                   |
 | ----------- | ----------------------------------------------------------------------------- |
-| `--all`     | Push all files, ignoring `.jrepoignore` exclusions                            |
-| `--force`   | Wipe the destination first, then push a clean copy (prompts for confirmation) |
+| `--all`     | Push all files; `.jrepoignore` only protects remote files from deletion       |
+| `--force`   | Wipe the destination (except protected files), then push a clean copy (prompts) |
 | `--dry-run` | Preview only — no files are copied or deleted                                 |
 
 **Examples:**
@@ -139,8 +140,8 @@ Mirrors a remote path **into** the current directory.
 
 | Flag        | Description                                                                       |
 | ----------- | --------------------------------------------------------------------------------- |
-| `--all`     | Pull all files, ignoring `.jrepoignore` exclusions                                |
-| `--force`   | Wipe the local directory first, then pull a clean copy (prompts for confirmation) |
+| `--all`     | Pull all files; `.jrepoignore` only protects local files from deletion            |
+| `--force`   | Wipe the local directory (except protected files), then pull a clean copy (prompts) |
 | `--dry-run` | Preview only — no files are copied or deleted                                     |
 | `--no-eol`  | Skip the automatic CRLF → LF line-ending fix (Linux only)                         |
 
@@ -216,6 +217,10 @@ Thumbs.db
 *.tmp
 *~
 ```
+
+> **Protected files:** push and pull mirror the source, so files that exist only at the destination are deleted — except files matched by `.jrepoignore`. This holds for `--all` (copies everything, but still keeps destination-only `.env`, `data/`, etc.) and `--force` (wipes everything else first). Without a `.jrepoignore`, `--all` protects nothing.
+>
+> **Windows limit:** Robocopy removes a destination folder as a whole when that folder no longer exists in the source, including protected files inside it (e.g. `old_module/.env`). Linux (rsync) keeps them.
 
 > **Important:** If `--all` is not used and no `.jrepoignore` file is found, the script will exit with an error. This prevents accidentally syncing everything (including secrets, data directories, etc.). Use `jrepo init` to create one, or pass `--all` if you intentionally want to sync everything.
 

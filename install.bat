@@ -49,26 +49,33 @@ COPY /Y LICENSE            "%INSTALL_DIR%\" >NUL 2>&1 && ECHO   Copied LICENSE
 
 ECHO.
 
-REM -- Update PATH (persistent + current session)
-ECHO "%PATH%" | findstr /I /C:"%INSTALL_DIR%" >nul 2>&1
-IF %errorlevel% equ 0 (
-    ECHO PATH: %INSTALL_DIR% is already in PATH.
-    GOTO :PATH_DONE
-)
+REM -- Update SYSTEM PATH (persistent).
+REM    Not SETX: it truncates to 1024 chars, and %PATH% mixes the user PATH
+REM    into the machine PATH. Read and write the registry value directly,
+REM    unexpanded, so %SystemRoot%-style entries survive.
 IF NOT "%IS_ADMIN%"=="1" (
     ECHO PATH: Skipped - no admin. Add this to your PATH manually:
     ECHO   %INSTALL_DIR%
     GOTO :PATH_DONE
 )
 
-REM -- Update SYSTEM PATH (persistent). Check SETX result BEFORE the SET below,
-REM    since SET always resets errorlevel to 0 and would mask a SETX failure.
-SETX /M PATH "%PATH%;%INSTALL_DIR%" >nul 2>&1
-IF %errorlevel% equ 0 (
-    REM -- Update CURRENT SESSION PATH (immediate use)
-    SET "PATH=%PATH%;%INSTALL_DIR%"
+POWERSHELL.exe -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$ErrorActionPreference = 'Stop';" ^
+  "$dir = $env:INSTALL_DIR;" ^
+  "$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true);" ^
+  "$cur = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames);" ^
+  "if (($cur -split ';' | ForEach-Object { $_.TrimEnd('\') }) -contains $dir.TrimEnd('\')) { exit 2 }" ^
+  "$key.SetValue('Path', ($cur.TrimEnd(';') + ';' + $dir), [Microsoft.Win32.RegistryValueKind]::ExpandString);" ^
+  "[Environment]::SetEnvironmentVariable('JREPO_INSTALL_TMP', '1', 'Machine');" ^
+  "[Environment]::SetEnvironmentVariable('JREPO_INSTALL_TMP', $null, 'Machine');" ^
+  "exit 0"
+REM    The two JREPO_INSTALL_TMP calls only broadcast WM_SETTINGCHANGE, so
+REM    new terminals opened from Explorer see the new PATH without a logoff.
+
+IF %errorlevel% equ 2 (
+    ECHO PATH: %INSTALL_DIR% is already in system PATH.
+) ELSE IF %errorlevel% equ 0 (
     ECHO PATH: Added %INSTALL_DIR% to system PATH.
-    ECHO PATH: Updated current session.
 ) ELSE (
     ECHO WARNING: Failed to update PATH. Add manually:
     ECHO   %INSTALL_DIR%
