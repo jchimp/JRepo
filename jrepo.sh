@@ -81,18 +81,26 @@ format_delta() {
     fi
 }
 
+# The post-pull fixes below take a NUL-separated list of the files this pull
+# copied (from rsync's itemized output), so they never touch excluded paths
+# such as data/ or volumes/, and skip the unchanged rest of the tree.
+
 fix_line_endings() {
-    local dir="$1"
+    local list="$1"
     local fixed=0
     local f
 
-    # One recursive grep sweep (-I skips binaries) instead of a
+    # One grep over the copied files (-I skips binaries) instead of a
     # file(1)+grep fork per file, which takes minutes on small SBCs.
+    # *.bat / *.cmd stay CRLF: cmd.exe misparses labels with LF endings.
     while IFS= read -r -d '' f; do
+        case "$f" in
+            *.bat|*.BAT|*.cmd|*.CMD) continue ;;
+        esac
         sed -i 's/\r$//' "$f"
         fixed=$((fixed + 1))
     # -U: read as binary so MSYS/Git-Bash grep can't strip CRs before matching.
-    done < <(grep -rIlZUP --exclude-dir=.git '\r$' "$dir" 2>/dev/null || true)
+    done < <(xargs -0 -r grep -IlZUP '\r$' -- < "$list" 2>/dev/null || true)
 
     if (( fixed > 0 )); then
         info "Line endings: fixed CRLF->LF in $fixed file(s)."
@@ -101,11 +109,11 @@ fix_line_endings() {
     fi
 }
 
-# After a pull, files land as 644 (see --chmod above). Restore the execute bit
-# on real scripts: anything named *.sh / *.bash, or whose first two bytes are
-# a shebang (#!).
+# New files land as 644 (see --chmod below). Restore the execute bit on real
+# scripts: anything named *.sh / *.bash, or whose first two bytes are a
+# shebang (#!). Updated files keep their existing mode (--no-perms).
 restore_exec_bits() {
-    local dir="$1"
+    local list="$1"
     local marked=0
     local f sig
 
@@ -121,13 +129,46 @@ restore_exec_bits() {
             chmod +x "$f"
             marked=$((marked + 1))
         fi
-    done < <(find "$dir" -type f -print0 2>/dev/null)
+    done < "$list"
 
     if (( marked > 0 )); then
         info "Exec bits: marked $marked script(s) executable."
     else
         info "Exec bits: no scripts found."
     fi
+}
+
+# Turn rsync itemized lines ("%i %n") into a NUL-separated list of the
+# regular files received. "%i" is 11 chars, so the name starts at col 12.
+received_files() {
+    local log="$1" dest="$2" line
+    while IFS= read -r line; do
+        if [[ "$line" == '>f'* ]]; then
+            printf '%s\0' "$dest/${line:12}"
+        fi
+    done < "$log"
+}
+
+# Delete everything in $DEST_DIR except paths the ignore file matches, by
+# mirroring an empty dir: rsync never deletes receiver-side excluded files,
+# even inside directories it removes. .jrepoignore itself is always kept.
+wipe_unprotected() {
+    local empty="$WORK_DIR/empty"
+    local args=(-r --delete --filter='P /.jrepoignore')
+    mkdir -p "$empty"
+    [[ -f "$IGNORE_FILE" ]] && args+=(--exclude-from="$IGNORE_FILE")
+    rsync "${args[@]}" "$empty/" "$DEST_DIR/"
+}
+
+# --all: copy everything, but turn each ignore pattern into an rsync protect
+# rule ("P pattern") so destination-only .env, data/ etc. survive --delete.
+write_protect_filter() {
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "${line//[[:space:]]/}" || "$line" == \#* ]] && continue
+        printf 'P %s\n' "$line"
+    done < "$IGNORE_FILE" > "$1"
 }
 
 show_help() {
@@ -154,6 +195,9 @@ show_help() {
     info ""
     info "  Pull normalizes perms to 644 (dirs 755) and re-marks"
     info "  scripts (*.sh / shebang) executable."
+    info ""
+    info "  Destination files matched by .jrepoignore are never"
+    info "  deleted, even with --all or --force."
     info ""
 }
 
@@ -307,6 +351,10 @@ fi
 PROJECT_DIR="$(pwd)"
 IGNORE_FILE="$PROJECT_DIR/.jrepoignore"
 
+# Scratch space for the wipe source, filter rules and transfer log.
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf "$WORK_DIR"' EXIT
+
 # Determine direction
 if [[ "$COMMAND" == "push" ]]; then
     SOURCE_DIR="$PROJECT_DIR"
@@ -363,10 +411,8 @@ fi
 #  Parse .jrepoignore
 # ===================================================================
 
-TEMP_IGNORE=""
-
 if [[ "$ALL" == true ]]; then
-    info "Syncing ALL files (ignoring .jrepoignore)."
+    info "Syncing ALL files (.jrepoignore only protects destination files)."
 else
     if [[ ! -f "$IGNORE_FILE" ]]; then
         err "No .jrepoignore file found. Use --all to sync without exclusions."
@@ -385,6 +431,7 @@ if [[ "$FORCE" == true ]]; then
         warn "  [DRY RUN] ================================================"
         warn "  Would DELETE all contents at ${FORCE_TARGET}:"
         warn "    $DEST_DIR"
+        warn "  except files matched by .jrepoignore."
         warn "  Then $COMMAND a fresh copy."
         warn "  =========================================================="
     else
@@ -393,6 +440,8 @@ if [[ "$FORCE" == true ]]; then
         warn "  WARNING: --force will DELETE all contents at ${FORCE_TARGET}!"
         warn "  =========================================================="
         warn "  $DEST_DIR"
+        warn ""
+        warn "  Kept: files matched by .jrepoignore, and .jrepoignore itself."
         warn ""
         warn "  Then $COMMAND a fresh copy from:"
         warn "  $SOURCE_DIR"
@@ -403,26 +452,11 @@ if [[ "$FORCE" == true ]]; then
             exit 0
         fi
 
-        # For pull --force: back up .jrepoignore before wiping local
-        if [[ "$COMMAND" == "pull" ]] && [[ "$ALL" != true ]] && [[ -f "$IGNORE_FILE" ]]; then
-            TEMP_IGNORE=$(mktemp)
-            cp "$IGNORE_FILE" "$TEMP_IGNORE"
-            info "Backed up .jrepoignore."
-        fi
-
         if [[ -d "$DEST_DIR" ]]; then
-            find "$DEST_DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-            ok "Destination wiped."
+            wipe_unprotected
+            ok "Destination wiped (protected files kept)."
         else
             info "Destination does not exist yet; nothing to wipe."
-        fi
-
-        # Restore .jrepoignore after wipe
-        if [[ -n "$TEMP_IGNORE" ]] && [[ -f "$TEMP_IGNORE" ]]; then
-            cp "$TEMP_IGNORE" "$IGNORE_FILE"
-            rm -f "$TEMP_IGNORE"
-            info "Restored .jrepoignore."
-            TEMP_IGNORE=""
         fi
     fi
 fi
@@ -470,17 +504,26 @@ if [[ "$DRY_RUN" == true ]]; then
     warn "[DRY RUN] No files will be copied."
 fi
 
-if [[ "$ALL" == true ]]; then
-    : # no exclusions
-else
-    if [[ -f "$IGNORE_FILE" ]]; then
+if [[ -f "$IGNORE_FILE" ]]; then
+    if [[ "$ALL" == true ]]; then
+        write_protect_filter "$WORK_DIR/protect"
+        RSYNC_ARGS+=(--filter="merge $WORK_DIR/protect")
+    else
         RSYNC_ARGS+=(--exclude-from="$IGNORE_FILE")
     fi
 fi
 
+# Pull: log what was received so the post-pull fixes touch only those files.
+TRANSFER_LOG="$WORK_DIR/transfer.log"
+: > "$TRANSFER_LOG"
+
 info ""
 info "Syncing..."
-rsync "${RSYNC_ARGS[@]}" "$SOURCE_TRAIL" "$DEST_DIR/"
+if [[ "$COMMAND" == "pull" ]] && [[ "$DRY_RUN" != true ]]; then
+    rsync "${RSYNC_ARGS[@]}" --out-format='%i %n' "$SOURCE_TRAIL" "$DEST_DIR/" > "$TRANSFER_LOG"
+else
+    rsync "${RSYNC_ARGS[@]}" "$SOURCE_TRAIL" "$DEST_DIR/"
+fi
 
 # ===================================================================
 #  Post-stats & summary
@@ -507,15 +550,18 @@ rule
 # ===================================================================
 
 if [[ "$COMMAND" == "pull" ]] && [[ "$DRY_RUN" != true ]]; then
+    RECEIVED="$WORK_DIR/received"
+    received_files "$TRANSFER_LOG" "${DEST_DIR%/}" > "$RECEIVED"
+
     if [[ "$NO_EOL" == true ]]; then
         info "Skipping line-ending fix (--no-eol)."
     else
         info "Checking line endings..."
-        fix_line_endings "$DEST_DIR"
+        fix_line_endings "$RECEIVED"
     fi
 
     info "Restoring execute bits on scripts..."
-    restore_exec_bits "$DEST_DIR"
+    restore_exec_bits "$RECEIVED"
 fi
 
 # ===================================================================
