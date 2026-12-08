@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.2](https://github.com/jchimp/JRepo/compare/v0.1.1...v0.1.2) (2026-12-08)
+
+
+### Bug Fixes
+
+* Protect ignored destination files from --force and --all deletes. ([cf19876](https://github.com/jchimp/JRepo/commit/cf198762f4d5ee17a15e8de7320c8bf64a9fa55b))
+* Protect ignored destination files from --force and --all deletes. ([c294ac3](https://github.com/jchimp/JRepo/commit/c294ac3560aae28ba3d2c1c3428a04c19ed5edeb))
+
 ## [0.1.1](https://github.com/jchimp/jrepo/compare/v0.1.0...v0.1.1) (2026-05-21)
 
 
